@@ -254,6 +254,10 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "                        Multiple -i flags combine images via in-context conditioning\n\n");
     fprintf(stderr, "  --input-latent PATH   Reference latent file (from --encode-latent)\n");
     fprintf(stderr, "  --encode-latent PATH  Encode first --input image to latent file and exit\n\n");
+    fprintf(stderr, "Latent walk (VAE-only interpolation between two images):\n");
+    fprintf(stderr, "  --latent-walk N       Generate N slerp-interpolated frames between two inputs\n");
+    fprintf(stderr, "                        Inputs: two -i images or .flxlat files\n");
+    fprintf(stderr, "                        Output: -o pattern with %%d (e.g., frame_%%03d.png)\n\n");
     fprintf(stderr, "Style morph daemon options:\n");
     fprintf(stderr, "      --morph-daemon            Start 5-anchor morph daemon (stdin commands)\n");
     fprintf(stderr, "      --anchor-center-latent P  Center anchor latent (.flxlat)\n");
@@ -288,6 +292,8 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  %s -d model/ --morph-daemon --anchor-center-latent c.flxlat \\\n", prog);
     fprintf(stderr, "      --anchor-tl-latent tl.flxlat --anchor-tr-latent tr.flxlat \\\n");
     fprintf(stderr, "      --anchor-bl-latent bl.flxlat --anchor-br-latent br.flxlat\n");
+    fprintf(stderr, "  %s -d model/ --latent-walk 10 -i a.png -i b.png -o /tmp/frame_%%03d.png\n", prog);
+    fprintf(stderr, "  %s -d model/ --latent-walk 30 -i a.flxlat -i b.flxlat -o /tmp/walk.png\n", prog);
 }
 
 /* ========================================================================
@@ -325,6 +331,7 @@ int main(int argc, char *argv[]) {
         {"preview-steps", required_argument, 0, 270},
         {"preview-guidance", required_argument, 0, 271},
         {"morph-beta", required_argument, 0, 272},
+        {"latent-walk", required_argument, 0, 273},
         {"quiet",      no_argument,       0, 'q'},
         {"verbose",    no_argument,       0, 'v'},
         {"help",       no_argument,       0, 'h'},
@@ -365,6 +372,7 @@ int main(int argc, char *argv[]) {
     int preview_steps = 0;
     float preview_guidance = 0.0f;
     float morph_beta = 3.0f;
+    int latent_walk_frames = 0;
 
     flux_params params = {
         .width = DEFAULT_WIDTH,
@@ -419,6 +427,7 @@ int main(int argc, char *argv[]) {
             case 270: preview_steps = atoi(optarg); break;
             case 271: preview_guidance = atof(optarg); break;
             case 272: morph_beta = atof(optarg); break;
+            case 273: latent_walk_frames = atoi(optarg); break;
             case 'q': output_level = OUTPUT_QUIET; break;
             case 'v': output_level = OUTPUT_VERBOSE; flux_verbose = 1; break;
             case 'h': print_usage(argv[0]); return 0;
@@ -490,11 +499,12 @@ int main(int argc, char *argv[]) {
 
     int encode_only_mode = (encode_latent_path != NULL);
     int morph_mode = morph_daemon;
+    int walk_mode = (latent_walk_frames > 0);
 
     /* Interactive mode: -d provided but no generation or latent mode args. */
     int interactive_mode = (!prompt && !embeddings_path && !output_path &&
                             !debug_py && !input_latent_path && !encode_only_mode &&
-                            !morph_mode);
+                            !morph_mode && !walk_mode);
 
     if (input_latent_path && num_inputs > 0) {
         fprintf(stderr, "Error: --input-latent cannot be used with --input (-i)\n");
@@ -539,7 +549,27 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if (!interactive_mode && !encode_only_mode && !morph_mode) {
+    if (walk_mode) {
+        if (num_inputs != 2) {
+            fprintf(stderr, "Error: --latent-walk requires exactly two -i inputs (images or .flxlat files)\n");
+            return 1;
+        }
+        if (!output_path) {
+            fprintf(stderr, "Error: --latent-walk requires -o output path pattern (e.g., frame_%%03d.png)\n");
+            return 1;
+        }
+        if (latent_walk_frames < 2) {
+            fprintf(stderr, "Error: --latent-walk requires at least 2 frames\n");
+            return 1;
+        }
+        if (encode_only_mode || morph_mode || prompt || embeddings_path ||
+            input_latent_path || debug_py) {
+            fprintf(stderr, "Error: --latent-walk cannot be combined with other generation modes\n");
+            return 1;
+        }
+    }
+
+    if (!interactive_mode && !encode_only_mode && !morph_mode && !walk_mode) {
         if (!prompt && !embeddings_path && !debug_py) {
             fprintf(stderr, "Error: Prompt (-p) or embeddings file (-e) is required\n\n");
             print_usage(argv[0]);
@@ -984,6 +1014,161 @@ morph_cleanup:
         free(anchor_tr);
         free(anchor_bl);
         free(anchor_br);
+        flux_free(ctx);
+#ifdef USE_METAL
+        flux_metal_cleanup();
+#endif
+        return rc;
+    }
+
+    if (walk_mode) {
+        int rc = 0;
+        float *latent_a = NULL;
+        float *latent_b = NULL;
+        float *interp = NULL;
+        int la_h = 0, la_w = 0, lb_h = 0, lb_w = 0;
+
+        /* Load or encode the two inputs */
+        for (int idx = 0; idx < 2; idx++) {
+            const char *path = input_paths[idx];
+            size_t plen = strlen(path);
+            int is_latent = (plen >= 7 &&
+                             strcmp(path + plen - 7, ".flxlat") == 0);
+            int *lh = (idx == 0) ? &la_h : &lb_h;
+            int *lw = (idx == 0) ? &la_w : &lb_w;
+            float **dst = (idx == 0) ? &latent_a : &latent_b;
+
+            if (is_latent) {
+                LOG_NORMAL("Loading latent %s...", path);
+                if (output_level >= OUTPUT_NORMAL) fflush(stderr);
+                timer_begin();
+                *dst = flux_load_latent(path, lh, lw);
+                if (!*dst) {
+                    fprintf(stderr, "\nError: Failed to load latent: %s\n",
+                            flux_get_error());
+                    rc = 1;
+                    goto walk_cleanup;
+                }
+                LOG_NORMAL(" done (%.1fs)\n", timer_end());
+            } else {
+                LOG_NORMAL("Encoding %s...", path);
+                if (output_level >= OUTPUT_NORMAL) fflush(stderr);
+                timer_begin();
+                flux_image *img = flux_image_load(path);
+                if (!img) {
+                    fprintf(stderr, "\nError: Failed to load image: %s\n", path);
+                    rc = 1;
+                    goto walk_cleanup;
+                }
+
+                /* Resize if dimensions were explicitly set */
+                flux_image *to_encode = img;
+                flux_image *resized = NULL;
+                if (width_set && height_set) {
+                    int enc_w = (params.width / 16) * 16;
+                    int enc_h = (params.height / 16) * 16;
+                    if (img->width != enc_w || img->height != enc_h) {
+                        resized = flux_image_resize(img, enc_w, enc_h);
+                        if (!resized) {
+                            fprintf(stderr, "\nError: Failed to resize image\n");
+                            flux_image_free(img);
+                            rc = 1;
+                            goto walk_cleanup;
+                        }
+                        to_encode = resized;
+                    }
+                }
+
+                *dst = flux_encode_image(ctx, to_encode, lh, lw);
+                if (resized) flux_image_free(resized);
+                flux_image_free(img);
+                if (!*dst) {
+                    fprintf(stderr, "\nError: Failed to encode image: %s\n",
+                            flux_get_error());
+                    rc = 1;
+                    goto walk_cleanup;
+                }
+                LOG_NORMAL(" done (%.1fs) [%dx%d latent]\n",
+                           timer_end(), *lw, *lh);
+            }
+        }
+
+        /* Validate matching dimensions */
+        if (la_h != lb_h || la_w != lb_w) {
+            fprintf(stderr, "Error: Latent size mismatch: %dx%d vs %dx%d\n"
+                    "  Encode both images at the same -W/-H to match.\n",
+                    la_w, la_h, lb_w, lb_h);
+            rc = 1;
+            goto walk_cleanup;
+        }
+
+        size_t latent_count = (size_t)FLUX_LATENT_CHANNELS *
+                              (size_t)la_h * (size_t)la_w;
+        interp = (float *)malloc(latent_count * sizeof(float));
+        if (!interp) {
+            fprintf(stderr, "Error: Out of memory\n");
+            rc = 1;
+            goto walk_cleanup;
+        }
+
+        LOG_NORMAL("Generating %d frames (%dx%d)...\n",
+                   latent_walk_frames, la_w * 16, la_h * 16);
+
+        char frame_path[2048];
+        for (int f = 0; f < latent_walk_frames; f++) {
+            float t = (latent_walk_frames > 1)
+                      ? (float)f / (float)(latent_walk_frames - 1)
+                      : 0.0f;
+
+            flux_slerp_latents(latent_a, latent_b, la_h, la_w, t, interp);
+
+            LOG_NORMAL("  Frame %d/%d (t=%.3f)...", f + 1, latent_walk_frames, t);
+            if (output_level >= OUTPUT_NORMAL) fflush(stderr);
+            timer_begin();
+
+            flux_image *img = flux_decode_latent(ctx, interp, la_h, la_w);
+            if (!img) {
+                fprintf(stderr, "\nError: Failed to decode frame %d: %s\n",
+                        f, flux_get_error());
+                rc = 1;
+                goto walk_cleanup;
+            }
+
+            /* Build output path */
+            if (strchr(output_path, '%')) {
+                snprintf(frame_path, sizeof(frame_path), output_path, f);
+            } else {
+                /* Insert frame number before extension */
+                const char *dot = strrchr(output_path, '.');
+                if (dot) {
+                    int prefix_len = (int)(dot - output_path);
+                    snprintf(frame_path, sizeof(frame_path),
+                             "%.*s_%03d%s", prefix_len, output_path,
+                             f, dot);
+                } else {
+                    snprintf(frame_path, sizeof(frame_path),
+                             "%s_%03d", output_path, f);
+                }
+            }
+
+            if (flux_image_save(img, frame_path) != 0) {
+                fprintf(stderr, "\nError: Failed to save %s\n", frame_path);
+                flux_image_free(img);
+                rc = 1;
+                goto walk_cleanup;
+            }
+            flux_image_free(img);
+
+            LOG_NORMAL(" %s (%.1fs)\n", frame_path, timer_end());
+        }
+
+        LOG_NORMAL("Latent walk complete: %d frames written.\n",
+                   latent_walk_frames);
+
+walk_cleanup:
+        free(latent_a);
+        free(latent_b);
+        free(interp);
         flux_free(ctx);
 #ifdef USE_METAL
         flux_metal_cleanup();

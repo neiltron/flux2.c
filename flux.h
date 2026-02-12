@@ -333,6 +333,17 @@ int flux_mix_style_latents(const float *center_latent,
                            float *out_mixed);
 
 /*
+ * Spherical linear interpolation (slerp) between two latent tensors.
+ * Both latents must have shape [FLUX_LATENT_CHANNELS, latent_h, latent_w].
+ * t ranges from 0.0 (returns a) to 1.0 (returns b).
+ * out must be preallocated with FLUX_LATENT_CHANNELS * latent_h * latent_w floats.
+ * Returns 0 on success, -1 on invalid parameters.
+ */
+int flux_slerp_latents(const float *a, const float *b,
+                       int latent_h, int latent_w,
+                       float t, float *out);
+
+/*
  * Encode text prompt to embeddings.
  * Returns embedding tensor [1, seq_len, 7680].
  * Caller must free() the returned pointer.

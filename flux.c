@@ -1468,6 +1468,53 @@ int flux_mix_style_latents(const float *center_latent,
     return 0;
 }
 
+int flux_slerp_latents(const float *a, const float *b,
+                       int latent_h, int latent_w,
+                       float t, float *out) {
+    if (!a || !b || !out || latent_h <= 0 || latent_w <= 0) {
+        set_error("Invalid slerp parameters");
+        return -1;
+    }
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+
+    size_t count = (size_t)FLUX_LATENT_CHANNELS * (size_t)latent_h * (size_t)latent_w;
+
+    /* Compute dot product and norms */
+    double dot = 0.0, norm_a = 0.0, norm_b = 0.0;
+    for (size_t i = 0; i < count; i++) {
+        dot += (double)a[i] * (double)b[i];
+        norm_a += (double)a[i] * (double)a[i];
+        norm_b += (double)b[i] * (double)b[i];
+    }
+    norm_a = sqrt(norm_a);
+    norm_b = sqrt(norm_b);
+
+    /* Cosine of angle between vectors */
+    double cos_omega = dot / (norm_a * norm_b + 1e-12);
+    if (cos_omega > 1.0) cos_omega = 1.0;
+    if (cos_omega < -1.0) cos_omega = -1.0;
+
+    double omega = acos(cos_omega);
+
+    /* If vectors are nearly parallel, fall back to lerp */
+    if (omega < 1e-6) {
+        for (size_t i = 0; i < count; i++) {
+            out[i] = (1.0f - t) * a[i] + t * b[i];
+        }
+        return 0;
+    }
+
+    double sin_omega = sin(omega);
+    double wa = sin((1.0 - (double)t) * omega) / sin_omega;
+    double wb = sin((double)t * omega) / sin_omega;
+
+    for (size_t i = 0; i < count; i++) {
+        out[i] = (float)(wa * (double)a[i] + wb * (double)b[i]);
+    }
+    return 0;
+}
+
 float *flux_denoise_step(flux_ctx *ctx, const float *z, float t,
                          const float *text_emb, int text_len,
                          int latent_h, int latent_w) {
