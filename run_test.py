@@ -10,8 +10,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-import numpy as np
-from PIL import Image
+try:
+    import numpy as np
+    from PIL import Image
+except ImportError:
+    np = None
+    Image = None
 
 # Test cases: uses mean_diff threshold to allow bf16 precision differences
 # while still catching actual bugs. Observed mean_diff values:
@@ -67,6 +71,16 @@ FULL_TESTS = [
                         "output is 1024x1024",
     },
 ]
+
+PARITY_TEST = {
+    "name": "img2img parity test (image input vs --input-latent)",
+    "prompt": "A colorful oil painting of a cat",
+    "seed": 456,
+    "steps": 4,
+    "width": 256,
+    "height": 256,
+    "input": "test_vectors/img2img_input_256x256.png",
+}
 
 
 def run_test(flux_binary: str, test: dict, model_dir: str) -> tuple[bool, str]:
@@ -141,6 +155,76 @@ def run_test(flux_binary: str, test: dict, model_dir: str) -> tuple[bool, str]:
         return False, f"mean_diff={mean_diff:.2f} > {threshold} (max={max_diff:.0f})"
 
 
+def run_latent_parity_test(flux_binary: str, model_dir: str) -> tuple[bool, str]:
+    """Compare img2img output between image input and precomputed latent input."""
+    with tempfile.NamedTemporaryFile(suffix=".flxlat", delete=False) as latent_file:
+        latent_path = latent_file.name
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as out_img_file:
+        out_img_path = out_img_file.name
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as out_lat_file:
+        out_lat_path = out_lat_file.name
+
+    test = PARITY_TEST
+
+    encode_cmd = [
+        flux_binary,
+        "-d", model_dir,
+        "-i", test["input"],
+        "--encode-latent", latent_path,
+    ]
+
+    img2img_cmd = [
+        flux_binary,
+        "-d", model_dir,
+        "-p", test["prompt"],
+        "--seed", str(test["seed"]),
+        "--steps", str(test["steps"]),
+        "-W", str(test["width"]),
+        "-H", str(test["height"]),
+        "-i", test["input"],
+        "-o", out_img_path,
+    ]
+
+    latent_cmd = [
+        flux_binary,
+        "-d", model_dir,
+        "-p", test["prompt"],
+        "--seed", str(test["seed"]),
+        "--steps", str(test["steps"]),
+        "-W", str(test["width"]),
+        "-H", str(test["height"]),
+        "--input-latent", latent_path,
+        "-o", out_lat_path,
+    ]
+
+    try:
+        for cmd in [encode_cmd, img2img_cmd, latent_cmd]:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            if result.returncode != 0:
+                return False, f"command failed ({' '.join(cmd)}): {result.stderr}"
+    except subprocess.TimeoutExpired:
+        return False, "timeout (300s)"
+    except FileNotFoundError:
+        return False, f"binary not found: {flux_binary}"
+
+    try:
+        out_img = np.array(Image.open(out_img_path))
+        out_lat = np.array(Image.open(out_lat_path))
+    except Exception as e:
+        return False, f"failed to load outputs: {e}"
+
+    if out_img.shape != out_lat.shape:
+        return False, f"shape mismatch: img={out_img.shape}, latent={out_lat.shape}"
+
+    diff = np.abs(out_img.astype(float) - out_lat.astype(float))
+    max_diff = diff.max()
+    mean_diff = diff.mean()
+
+    if max_diff == 0:
+        return True, "exact match"
+    return False, f"mismatch: mean_diff={mean_diff:.4f}, max_diff={max_diff:.0f}"
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run FLUX inference tests")
     parser.add_argument("--flux-binary", default="./flux", help="Path to flux binary")
@@ -148,7 +232,14 @@ def main():
     parser.add_argument("--quick", action="store_true", help="Run only the quick 64x64 test")
     parser.add_argument("--full", action="store_true",
                         help="Also run slow tests that require visual inspection")
+    parser.add_argument("--parity-latent", action="store_true",
+                        help="Also run img2img parity test (--input-latent vs -i)")
     args = parser.parse_args()
+
+    if np is None or Image is None:
+        print("Error: run_test.py requires numpy and Pillow")
+        print("Install with: pip install numpy pillow")
+        return 1
 
     if args.quick:
         tests_to_run = TESTS[:1]
@@ -156,7 +247,8 @@ def main():
         tests_to_run = list(TESTS)
     full_tests_to_run = list(FULL_TESTS) if args.full else []
 
-    total = len(tests_to_run) + len(full_tests_to_run)
+    parity_tests = [PARITY_TEST] if args.parity_latent else []
+    total = len(tests_to_run) + len(full_tests_to_run) + len(parity_tests)
     print(f"Running {total} test(s)...\n")
 
     passed = 0
@@ -216,6 +308,16 @@ def main():
             if "visual_check" in test:
                 visual_checks.append((test["name"], output_path,
                                       test["visual_check"]))
+        else:
+            print(f"    FAIL: {msg}")
+            failed += 1
+
+    for k, test in enumerate(parity_tests, len(tests_to_run) + len(full_tests_to_run) + 1):
+        print(f"[{k}/{total}] {test['name']}...")
+        ok, msg = run_latent_parity_test(args.flux_binary, args.model_dir)
+        if ok:
+            print(f"    PASS: {msg}")
+            passed += 1
         else:
             print(f"    FAIL: {msg}")
             failed += 1

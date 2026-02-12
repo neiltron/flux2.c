@@ -124,6 +124,84 @@ FLUX.2 uses **in-context conditioning** for image-to-image generation. Unlike tr
 
 The model will generate a higher-resolution version while preserving the composition and details of the input.
 
+### Pre-Encoded Reference Latents
+
+You can pre-encode a reference image once, save it, and reuse it for fast
+iterative img2img workflows (for example style-morph anchor exploration):
+
+```bash
+# Encode image -> latent file and exit
+./flux -d flux-klein-4b -i photo.png --encode-latent photo.flxlat
+
+# Reuse saved latent for img2img
+./flux -d flux-klein-4b -p "oil painting style" --input-latent photo.flxlat -o painting.png
+```
+
+### 5-Anchor Style Morph Daemon (MVP)
+
+Start a long-running process with 5 anchor latents (center + 4 corners):
+
+```bash
+./flux -d flux-klein-4b --morph-daemon \
+  --anchor-center-latent center.flxlat \
+  --anchor-tl-latent tl.flxlat \
+  --anchor-tr-latent tr.flxlat \
+  --anchor-bl-latent bl.flxlat \
+  --anchor-br-latent br.flxlat \
+  -p "oil painting portrait"
+```
+
+Send commands over stdin:
+
+```text
+preview <x> <y> <seed> <output_png>
+render  <x> <y> <seed> <output_png>
+weights <x> <y>
+prompt <text>
+quit
+```
+
+`x` and `y` are normalized to `[-1, +1]`. The daemon returns one JSON line per command.
+
+### Random-Walk Test Script
+
+Use the helper script to do the full loop automatically:
+- encode anchors (if latent files not provided),
+- run morph daemon,
+- render random-walk frames,
+- compile an MP4 with ffmpeg.
+
+```bash
+python3 scripts/morph_random_walk.py \
+  --model-dir flux-klein-4b \
+  --prompt "oil painting portrait" \
+  --center-image anchors/center.png \
+  --tl-image anchors/tl.png \
+  --tr-image anchors/tr.png \
+  --bl-image anchors/bl.png \
+  --br-image anchors/br.png \
+  --mode preview \
+  --frames 180 \
+  --fps 15 \
+  --output-dir morph_walk_output
+```
+
+Use `--help` to see all options, including:
+- using pre-encoded `--*-latent` anchor paths,
+- anchor normalization size via `--anchor-width/--anchor-height` (defaults to preview size),
+- `--mode render` for higher quality frames,
+- path controls:
+  - `--path-mode flow` (default, smooth heading-based motion),
+  - `--path-mode waypoints` (spline-like target interpolation, minimal backtracking),
+  - `--path-mode lissajous` (pure sinusoidal loop),
+  - `--path-mode walk` (legacy inertial random walk),
+- daemon settings (`--morph-beta`, preview/render step/size params),
+- `--no-video` to skip ffmpeg compilation.
+
+Outputs include timing info:
+- `frames.jsonl` has `frame_gen_ms` for each frame,
+- `summary.json` has min/p50/p90/mean/max frame generation times plus run totals.
+
 ### Multi-Reference Generation
 
 Combine elements from multiple reference images:
@@ -198,6 +276,23 @@ Done -> /tmp/flux-.../image-0003.png (ref $2)
 **Image-to-image options:**
 ```
 -i, --input PATH      Reference image (can be specified multiple times)
+    --input-latent PATH   Reference latent file (from --encode-latent)
+    --encode-latent PATH  Encode first --input image to latent file and exit
+```
+
+**Style morph daemon options:**
+```
+    --morph-daemon            Start 5-anchor morph daemon
+    --anchor-center-latent P  Center anchor latent (.flxlat)
+    --anchor-tl-latent P      Top-left anchor latent (.flxlat)
+    --anchor-tr-latent P      Top-right anchor latent (.flxlat)
+    --anchor-bl-latent P      Bottom-left anchor latent (.flxlat)
+    --anchor-br-latent P      Bottom-right anchor latent (.flxlat)
+    --morph-beta N            Center stickiness exponent (default: 3.0)
+    --preview-width N         Preview width
+    --preview-height N        Preview height
+    --preview-steps N         Preview steps
+    --preview-guidance N      Preview guidance
 ```
 
 **Output options:**
@@ -307,6 +402,7 @@ You can also run the test script directly for more options:
 ```bash
 python3 run_test.py --help
 python3 run_test.py --quick          # Quick test only
+python3 run_test.py --parity-latent  # Verify -i and --input-latent parity
 python3 run_test.py --flux-binary ./flux --model-dir /path/to/model
 ```
 
