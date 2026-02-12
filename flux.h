@@ -57,6 +57,7 @@ extern "C" {
 typedef struct flux_ctx flux_ctx;
 typedef struct flux_image flux_image;
 typedef struct flux_tokenizer flux_tokenizer;
+typedef struct flux_morph_weights flux_morph_weights;
 
 /* ========================================================================
  * Image Structure
@@ -67,6 +68,18 @@ struct flux_image {
     int height;
     int channels;       /* 3 for RGB, 4 for RGBA */
     uint8_t *data;      /* Row-major, channel-interleaved */
+};
+
+/*
+ * Style-morph weights for 5 anchors:
+ * center, top-left, top-right, bottom-left, bottom-right.
+ */
+struct flux_morph_weights {
+    float center;
+    float tl;
+    float tr;
+    float bl;
+    float br;
 };
 
 /* ========================================================================
@@ -148,6 +161,15 @@ flux_image *flux_generate(flux_ctx *ctx, const char *prompt,
  */
 flux_image *flux_img2img(flux_ctx *ctx, const char *prompt,
                          const flux_image *input, const flux_params *params);
+
+/*
+ * Image-to-image generation from a precomputed reference latent.
+ * ref_latent must be [FLUX_LATENT_CHANNELS, ref_latent_h, ref_latent_w] in NCHW.
+ */
+flux_image *flux_img2img_latent(flux_ctx *ctx, const char *prompt,
+                                const float *ref_latent,
+                                int ref_latent_h, int ref_latent_w,
+                                const flux_params *params);
 
 /*
  * Multi-reference generation (up to 4 reference images for klein).
@@ -275,6 +297,40 @@ float *flux_encode_image(flux_ctx *ctx, const flux_image *img,
  */
 flux_image *flux_decode_latent(flux_ctx *ctx, const float *latent,
                                int latent_h, int latent_w);
+
+/*
+ * Save/load latent tensors to/from disk.
+ * Stored format is a simple binary container with:
+ *   magic + version + channels + latent_h + latent_w + float32 NCHW payload.
+ * Channels must be FLUX_LATENT_CHANNELS.
+ */
+int flux_save_latent(const char *path, const float *latent,
+                     int latent_h, int latent_w);
+float *flux_load_latent(const char *path, int *out_h, int *out_w);
+
+/*
+ * Compute 5-anchor style morph weights from normalized coordinates.
+ * x, y are expected in [-1, +1] (values outside are clamped).
+ * beta controls center stickiness: larger beta keeps more center influence.
+ * Returns 0 on success, -1 on invalid parameters.
+ */
+int flux_compute_style_morph_weights(float x, float y, float beta,
+                                     flux_morph_weights *out_weights);
+
+/*
+ * Mix 5 same-shape latent tensors using style morph weights.
+ * All latents are expected in NCHW with FLUX_LATENT_CHANNELS channels.
+ * out_mixed must be preallocated with channels * latent_h * latent_w floats.
+ * Returns 0 on success, -1 on invalid parameters.
+ */
+int flux_mix_style_latents(const float *center_latent,
+                           const float *tl_latent,
+                           const float *tr_latent,
+                           const float *bl_latent,
+                           const float *br_latent,
+                           int latent_h, int latent_w,
+                           const flux_morph_weights *weights,
+                           float *out_mixed);
 
 /*
  * Encode text prompt to embeddings.

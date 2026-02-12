@@ -14,6 +14,7 @@
 #include <string.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <math.h>
 
 #ifdef USE_METAL
 #include "flux_metal.h"
@@ -770,9 +771,11 @@ static int fit_refs_for_attention(int num_heads,
  * Image-to-Image Generation
  * ======================================================================== */
 
-flux_image *flux_img2img(flux_ctx *ctx, const char *prompt,
-                         const flux_image *input, const flux_params *params) {
-    if (!ctx || !prompt || !input) {
+flux_image *flux_img2img_latent(flux_ctx *ctx, const char *prompt,
+                                const float *ref_latent,
+                                int ref_latent_h, int ref_latent_w,
+                                const flux_params *params) {
+    if (!ctx || !prompt || !ref_latent || ref_latent_h <= 0 || ref_latent_w <= 0) {
         set_error("Invalid parameters");
         return NULL;
     }
@@ -784,11 +787,11 @@ flux_image *flux_img2img(flux_ctx *ctx, const char *prompt,
         p = (flux_params)FLUX_PARAMS_DEFAULT;
     }
 
-    /* Use input image dimensions if not specified */
-    if (p.width <= 0) p.width = input->width;
-    if (p.height <= 0) p.height = input->height;
+    /* Default output size to reference latent size if not provided. */
+    if (p.width <= 0) p.width = ref_latent_w * 16;
+    if (p.height <= 0) p.height = ref_latent_h * 16;
 
-    /* Clamp to VAE max dimensions, preserving aspect ratio */
+    /* Clamp to VAE max dimensions, preserving aspect ratio. */
     if (p.width > FLUX_VAE_MAX_DIM || p.height > FLUX_VAE_MAX_DIM) {
         float scale = (float)FLUX_VAE_MAX_DIM /
                       (p.width > p.height ? p.width : p.height);
@@ -796,45 +799,32 @@ flux_image *flux_img2img(flux_ctx *ctx, const char *prompt,
         p.height = (int)(p.height * scale);
     }
 
-    /* Ensure divisible by 16 */
+    /* Ensure divisible by 16. */
     p.width = (p.width / 16) * 16;
     p.height = (p.height / 16) * 16;
-
-    /* Check attention memory budget — shrink reference if needed. */
-    int ref_w = p.width, ref_h = p.height;
-    {
-        int ref_dims[2] = { p.height, p.width };
-        if (fit_refs_for_attention(ctx->num_heads, p.height, p.width,
-                                    ref_dims, 1, FLUX_MAX_SEQ_LEN)) {
-            fprintf(stderr, "Note: reference image resized from %dx%d to %dx%d "
-                    "(GPU attention memory limit)\n",
-                    p.width, p.height, ref_dims[1], ref_dims[0]);
-            ref_h = ref_dims[0];
-            ref_w = ref_dims[1];
-        }
+    if (p.width <= 0 || p.height <= 0) {
+        set_error("Invalid output dimensions");
+        return NULL;
     }
 
-    /* Resize input if needed */
-    flux_image *resized = NULL;
-    const flux_image *img_to_use = input;
-    if (input->width != ref_w || input->height != ref_h) {
-        resized = flux_image_resize(input, ref_w, ref_h);
-        if (!resized) {
-            set_error("Failed to resize input image");
+    /* Reference latent is precomputed; reject if attention would require resizing it. */
+    {
+        int ref_dims[2] = { ref_latent_h * 16, ref_latent_w * 16 };
+        if (fit_refs_for_attention(ctx->num_heads, p.height, p.width,
+                                   ref_dims, 1, FLUX_MAX_SEQ_LEN)) {
+            set_error("Reference latent is too large for attention memory limit");
             return NULL;
         }
-        img_to_use = resized;
     }
 
-    /* Resolve steps and guidance */
+    /* Resolve steps and guidance. */
     if (p.num_steps <= 0) p.num_steps = ctx->default_steps;
     float guidance = (p.guidance > 0) ? p.guidance : ctx->default_guidance;
 
-    /* Encode text */
+    /* Encode text. */
     int text_seq;
     float *text_emb = flux_encode_text(ctx, prompt, &text_seq);
     if (!text_emb) {
-        if (resized) flux_image_free(resized);
         set_error("Failed to encode prompt");
         return NULL;
     }
@@ -845,48 +835,18 @@ flux_image *flux_img2img(flux_ctx *ctx, const char *prompt,
         text_emb_uncond = flux_encode_text(ctx, "", &text_seq_uncond);
         if (!text_emb_uncond) {
             free(text_emb);
-            if (resized) flux_image_free(resized);
             set_error("Failed to encode empty prompt for CFG");
             return NULL;
         }
     }
 
-    /* Release text encoder to free ~8GB before loading transformer */
+    /* Release text encoder to free ~8GB before loading transformer. */
     flux_release_text_encoder(ctx);
 
-    /* Load transformer now (after text encoder is freed to reduce peak memory) */
+    /* Load transformer now (after text encoder is freed to reduce peak memory). */
     if (!flux_load_transformer_if_needed(ctx)) {
         free(text_emb);
         free(text_emb_uncond);
-        if (resized) flux_image_free(resized);
-        return NULL;
-    }
-
-    /* Encode image to latent */
-    if (flux_phase_callback) flux_phase_callback("encoding reference image", 0);
-    float *img_tensor = flux_image_to_tensor(img_to_use);
-    if (resized) flux_image_free(resized);
-
-    int latent_h, latent_w;
-    float *img_latent = NULL;
-
-    if (ctx->vae) {
-        img_latent = flux_vae_encode(ctx->vae, img_tensor, 1,
-                                     ref_h, ref_w, &latent_h, &latent_w);
-    } else {
-        /* Placeholder if no VAE */
-        latent_h = ref_h / 16;
-        latent_w = ref_w / 16;
-        img_latent = (float *)calloc(FLUX_LATENT_CHANNELS * latent_h * latent_w, sizeof(float));
-    }
-
-    free(img_tensor);
-    if (flux_phase_callback) flux_phase_callback("encoding reference image", 1);
-
-    if (!img_latent) {
-        free(text_emb);
-        free(text_emb_uncond);
-        set_error("Failed to encode image");
         return NULL;
     }
 
@@ -906,23 +866,23 @@ flux_image *flux_img2img(flux_ctx *ctx, const char *prompt,
     int out_lat_w = p.width / 16;
     int image_seq_len = out_lat_h * out_lat_w;  /* For schedule calculation */
 
-    /* Get schedule */
+    /* Get schedule. */
     float *schedule = flux_selected_schedule(&p, image_seq_len);
 
-    /* Initialize target latent with pure noise */
+    /* Initialize target latent with pure noise. */
     int64_t seed = (p.seed < 0) ? (int64_t)time(NULL) : p.seed;
     float *z = flux_init_noise(1, FLUX_LATENT_CHANNELS, out_lat_h, out_lat_w, seed);
 
-    /* Reference image latent is img_latent, with T offset = 10 */
+    /* Reference image latent is ref_latent, with T offset = 10. */
     int t_offset = 10;
 
-    /* Sample using in-context conditioning */
+    /* Sample using in-context conditioning. */
     float *latent;
     if (ctx->is_distilled) {
         latent = flux_sample_euler_with_refs(
             ctx->transformer, ctx->qwen3_encoder,
             z, 1, FLUX_LATENT_CHANNELS, out_lat_h, out_lat_w,
-            img_latent, latent_h, latent_w,
+            ref_latent, ref_latent_h, ref_latent_w,
             t_offset,
             text_emb, text_seq,
             schedule, num_steps,
@@ -932,7 +892,7 @@ flux_image *flux_img2img(flux_ctx *ctx, const char *prompt,
         latent = flux_sample_euler_cfg_with_refs(
             ctx->transformer, ctx->qwen3_encoder,
             z, 1, FLUX_LATENT_CHANNELS, out_lat_h, out_lat_w,
-            img_latent, latent_h, latent_w,
+            ref_latent, ref_latent_h, ref_latent_w,
             t_offset,
             text_emb, text_seq,
             text_emb_uncond, text_seq_uncond,
@@ -943,7 +903,6 @@ flux_image *flux_img2img(flux_ctx *ctx, const char *prompt,
     }
 
     free(z);
-    free(img_latent);
     free(schedule);
     free(text_emb);
     free(text_emb_uncond);
@@ -953,7 +912,7 @@ flux_image *flux_img2img(flux_ctx *ctx, const char *prompt,
         return NULL;
     }
 
-    /* Decode */
+    /* Decode. */
     flux_image *result = NULL;
     if (ctx->vae) {
         if (flux_phase_callback) flux_phase_callback("decoding image", 0);
@@ -962,6 +921,97 @@ flux_image *flux_img2img(flux_ctx *ctx, const char *prompt,
     }
 
     free(latent);
+    return result;
+}
+
+flux_image *flux_img2img(flux_ctx *ctx, const char *prompt,
+                         const flux_image *input, const flux_params *params) {
+    if (!ctx || !prompt || !input) {
+        set_error("Invalid parameters");
+        return NULL;
+    }
+
+    flux_params p;
+    if (params) {
+        p = *params;
+    } else {
+        p = (flux_params)FLUX_PARAMS_DEFAULT;
+    }
+
+    /* Use input image dimensions if not specified. */
+    if (p.width <= 0) p.width = input->width;
+    if (p.height <= 0) p.height = input->height;
+
+    /* Clamp to VAE max dimensions, preserving aspect ratio. */
+    if (p.width > FLUX_VAE_MAX_DIM || p.height > FLUX_VAE_MAX_DIM) {
+        float scale = (float)FLUX_VAE_MAX_DIM /
+                      (p.width > p.height ? p.width : p.height);
+        p.width = (int)(p.width * scale);
+        p.height = (int)(p.height * scale);
+    }
+
+    /* Ensure divisible by 16. */
+    p.width = (p.width / 16) * 16;
+    p.height = (p.height / 16) * 16;
+
+    /* Check attention memory budget — shrink reference if needed. */
+    int ref_w = p.width, ref_h = p.height;
+    {
+        int ref_dims[2] = { p.height, p.width };
+        if (fit_refs_for_attention(ctx->num_heads, p.height, p.width,
+                                   ref_dims, 1, FLUX_MAX_SEQ_LEN)) {
+            fprintf(stderr, "Note: reference image resized from %dx%d to %dx%d "
+                    "(GPU attention memory limit)\n",
+                    p.width, p.height, ref_dims[1], ref_dims[0]);
+            ref_h = ref_dims[0];
+            ref_w = ref_dims[1];
+        }
+    }
+
+    /* Resize input if needed. */
+    flux_image *resized = NULL;
+    const flux_image *img_to_use = input;
+    if (input->width != ref_w || input->height != ref_h) {
+        resized = flux_image_resize(input, ref_w, ref_h);
+        if (!resized) {
+            set_error("Failed to resize input image");
+            return NULL;
+        }
+        img_to_use = resized;
+    }
+
+    /* Encode image to latent. */
+    if (flux_phase_callback) flux_phase_callback("encoding reference image", 0);
+    float *img_tensor = flux_image_to_tensor(img_to_use);
+    if (resized) flux_image_free(resized);
+    if (!img_tensor) {
+        set_error("Failed to convert input image to tensor");
+        return NULL;
+    }
+
+    int latent_h, latent_w;
+    float *img_latent = NULL;
+    if (ctx->vae) {
+        img_latent = flux_vae_encode(ctx->vae, img_tensor, 1,
+                                     ref_h, ref_w, &latent_h, &latent_w);
+    } else {
+        /* Placeholder if no VAE. */
+        latent_h = ref_h / 16;
+        latent_w = ref_w / 16;
+        img_latent = (float *)calloc(FLUX_LATENT_CHANNELS * latent_h * latent_w, sizeof(float));
+    }
+    free(img_tensor);
+    if (flux_phase_callback) flux_phase_callback("encoding reference image", 1);
+
+    if (!img_latent) {
+        set_error("Failed to encode image");
+        return NULL;
+    }
+
+    flux_image *result = flux_img2img_latent(
+        ctx, prompt, img_latent, latent_h, latent_w, &p
+    );
+    free(img_latent);
     return result;
 }
 
@@ -1245,6 +1295,177 @@ flux_image *flux_decode_latent(flux_ctx *ctx, const float *latent,
     flux_image *img = flux_vae_decode(ctx->vae, latent, 1, latent_h, latent_w);
     if (flux_phase_callback) flux_phase_callback("decoding image", 1);
     return img;
+}
+
+int flux_save_latent(const char *path, const float *latent,
+                     int latent_h, int latent_w) {
+    if (!path || !latent || latent_h <= 0 || latent_w <= 0) {
+        set_error("Invalid latent save parameters");
+        return -1;
+    }
+
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        set_error("Failed to open latent file for writing");
+        return -1;
+    }
+
+    const char magic[8] = {'F', 'L', 'X', 'L', 'A', 'T', 1, 0};
+    uint32_t version = 1;
+    uint32_t channels = FLUX_LATENT_CHANNELS;
+    uint32_t h = (uint32_t)latent_h;
+    uint32_t w = (uint32_t)latent_w;
+    uint32_t reserved = 0;
+    size_t count = (size_t)channels * (size_t)h * (size_t)w;
+
+    int ok = 1;
+    ok &= fwrite(magic, 1, sizeof(magic), f) == sizeof(magic);
+    ok &= fwrite(&version, sizeof(version), 1, f) == 1;
+    ok &= fwrite(&channels, sizeof(channels), 1, f) == 1;
+    ok &= fwrite(&h, sizeof(h), 1, f) == 1;
+    ok &= fwrite(&w, sizeof(w), 1, f) == 1;
+    ok &= fwrite(&reserved, sizeof(reserved), 1, f) == 1;
+    ok &= fwrite(latent, sizeof(float), count, f) == count;
+
+    fclose(f);
+    if (!ok) {
+        set_error("Failed to write latent file");
+        return -1;
+    }
+    return 0;
+}
+
+float *flux_load_latent(const char *path, int *out_h, int *out_w) {
+    if (!path || !out_h || !out_w) {
+        set_error("Invalid latent load parameters");
+        return NULL;
+    }
+    *out_h = 0;
+    *out_w = 0;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        set_error("Failed to open latent file");
+        return NULL;
+    }
+
+    char magic[8];
+    uint32_t version, channels, h, w, reserved;
+    int ok = 1;
+    ok &= fread(magic, 1, sizeof(magic), f) == sizeof(magic);
+    ok &= fread(&version, sizeof(version), 1, f) == 1;
+    ok &= fread(&channels, sizeof(channels), 1, f) == 1;
+    ok &= fread(&h, sizeof(h), 1, f) == 1;
+    ok &= fread(&w, sizeof(w), 1, f) == 1;
+    ok &= fread(&reserved, sizeof(reserved), 1, f) == 1;
+
+    const char expected_magic[8] = {'F', 'L', 'X', 'L', 'A', 'T', 1, 0};
+    if (!ok || memcmp(magic, expected_magic, sizeof(magic)) != 0 ||
+        version != 1 || channels != FLUX_LATENT_CHANNELS ||
+        h == 0 || w == 0) {
+        fclose(f);
+        set_error("Invalid latent file format");
+        return NULL;
+    }
+
+    size_t count = (size_t)channels * (size_t)h * (size_t)w;
+    float *latent = (float *)malloc(count * sizeof(float));
+    if (!latent) {
+        fclose(f);
+        set_error("Out of memory loading latent");
+        return NULL;
+    }
+
+    if (fread(latent, sizeof(float), count, f) != count) {
+        free(latent);
+        fclose(f);
+        set_error("Unexpected end of latent file");
+        return NULL;
+    }
+
+    fclose(f);
+    *out_h = (int)h;
+    *out_w = (int)w;
+    return latent;
+}
+
+int flux_compute_style_morph_weights(float x, float y, float beta,
+                                     flux_morph_weights *out_weights) {
+    if (!out_weights || beta <= 0.0f) {
+        set_error("Invalid morph weight parameters");
+        return -1;
+    }
+
+    if (x < -1.0f) x = -1.0f;
+    if (x > 1.0f) x = 1.0f;
+    if (y < -1.0f) y = -1.0f;
+    if (y > 1.0f) y = 1.0f;
+
+    float u = (x + 1.0f) * 0.5f;
+    float v = (y + 1.0f) * 0.5f;
+
+    float w_tl = (1.0f - u) * (1.0f - v);
+    float w_tr = u * (1.0f - v);
+    float w_bl = (1.0f - u) * v;
+    float w_br = u * v;
+
+    float r = sqrtf(x * x + y * y);
+    if (r > 1.0f) r = 1.0f;
+
+    float w_center = powf(1.0f - r, beta);
+    if (w_center < 0.0f) w_center = 0.0f;
+    if (w_center > 1.0f) w_center = 1.0f;
+
+    float corner_sum = w_tl + w_tr + w_bl + w_br;
+    if (corner_sum > 0.0f) {
+        float scale = (1.0f - w_center) / corner_sum;
+        w_tl *= scale;
+        w_tr *= scale;
+        w_bl *= scale;
+        w_br *= scale;
+    } else {
+        w_tl = w_tr = w_bl = w_br = 0.0f;
+        w_center = 1.0f;
+    }
+
+    out_weights->center = w_center;
+    out_weights->tl = w_tl;
+    out_weights->tr = w_tr;
+    out_weights->bl = w_bl;
+    out_weights->br = w_br;
+    return 0;
+}
+
+int flux_mix_style_latents(const float *center_latent,
+                           const float *tl_latent,
+                           const float *tr_latent,
+                           const float *bl_latent,
+                           const float *br_latent,
+                           int latent_h, int latent_w,
+                           const flux_morph_weights *weights,
+                           float *out_mixed) {
+    if (!center_latent || !tl_latent || !tr_latent || !bl_latent || !br_latent ||
+        latent_h <= 0 || latent_w <= 0 || !weights || !out_mixed) {
+        set_error("Invalid latent mixing parameters");
+        return -1;
+    }
+
+    size_t count = (size_t)FLUX_LATENT_CHANNELS * (size_t)latent_h * (size_t)latent_w;
+    float wc = weights->center;
+    float wtl = weights->tl;
+    float wtr = weights->tr;
+    float wbl = weights->bl;
+    float wbr = weights->br;
+
+    for (size_t i = 0; i < count; i++) {
+        out_mixed[i] = wc * center_latent[i] +
+                       wtl * tl_latent[i] +
+                       wtr * tr_latent[i] +
+                       wbl * bl_latent[i] +
+                       wbr * br_latent[i];
+    }
+
+    return 0;
 }
 
 float *flux_denoise_step(flux_ctx *ctx, const float *z, float t,
