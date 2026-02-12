@@ -29,6 +29,7 @@
 #include <string.h>
 #include <getopt.h>
 #include <time.h>
+#include <ctype.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -205,6 +206,17 @@ static double timer_end(void) {
 /* Print only in verbose mode */
 #define LOG_VERBOSE(...) do { if (output_level >= OUTPUT_VERBOSE) fprintf(stderr, __VA_ARGS__); } while(0)
 
+static char *trim_whitespace(char *s) {
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (*s == '\0') return s;
+    char *end = s + strlen(s) - 1;
+    while (end > s && isspace((unsigned char)*end)) {
+        *end = '\0';
+        end--;
+    }
+    return s;
+}
+
 /* ========================================================================
  * Usage and Help
  * ======================================================================== */
@@ -218,10 +230,14 @@ static double timer_end(void) {
 static void print_usage(const char *prog) {
     fprintf(stderr, "FLUX.2 klein - Pure C Image Generation\n\n");
     fprintf(stderr, "Usage: %s [options]\n\n", prog);
-    fprintf(stderr, "Required:\n");
+    fprintf(stderr, "Required (generation):\n");
     fprintf(stderr, "  -d, --dir PATH        Path to model directory\n");
     fprintf(stderr, "  -p, --prompt TEXT     Text prompt for generation\n");
     fprintf(stderr, "  -o, --output PATH     Output image path (.png, .ppm)\n\n");
+    fprintf(stderr, "Required (latent encode mode):\n");
+    fprintf(stderr, "  -d, --dir PATH        Path to model directory\n");
+    fprintf(stderr, "  -i, --input PATH      Source image\n");
+    fprintf(stderr, "      --encode-latent PATH  Output latent file\n\n");
     fprintf(stderr, "Generation options:\n");
     fprintf(stderr, "  -W, --width N         Output width (default: %d)\n", DEFAULT_WIDTH);
     fprintf(stderr, "  -H, --height N        Output height (default: %d)\n", DEFAULT_HEIGHT);
@@ -236,6 +252,20 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "Reference images (img2img / multi-reference):\n");
     fprintf(stderr, "  -i, --input PATH      Reference image (can specify up to %d)\n", MAX_INPUT_IMAGES);
     fprintf(stderr, "                        Multiple -i flags combine images via in-context conditioning\n\n");
+    fprintf(stderr, "  --input-latent PATH   Reference latent file (from --encode-latent)\n");
+    fprintf(stderr, "  --encode-latent PATH  Encode first --input image to latent file and exit\n\n");
+    fprintf(stderr, "Style morph daemon options:\n");
+    fprintf(stderr, "      --morph-daemon            Start 5-anchor morph daemon (stdin commands)\n");
+    fprintf(stderr, "      --anchor-center-latent P  Center anchor latent (.flxlat)\n");
+    fprintf(stderr, "      --anchor-tl-latent P      Top-left anchor latent (.flxlat)\n");
+    fprintf(stderr, "      --anchor-tr-latent P      Top-right anchor latent (.flxlat)\n");
+    fprintf(stderr, "      --anchor-bl-latent P      Bottom-left anchor latent (.flxlat)\n");
+    fprintf(stderr, "      --anchor-br-latent P      Bottom-right anchor latent (.flxlat)\n");
+    fprintf(stderr, "      --morph-beta N            Center stickiness exponent (default: 3.0)\n");
+    fprintf(stderr, "      --preview-width N         Preview width (default: min(render, 512))\n");
+    fprintf(stderr, "      --preview-height N        Preview height (default: min(render, 512))\n");
+    fprintf(stderr, "      --preview-steps N         Preview steps (default: 4 distilled / 10 base)\n");
+    fprintf(stderr, "      --preview-guidance N      Preview guidance (default: model auto)\n\n");
     fprintf(stderr, "Output options:\n");
     fprintf(stderr, "  -q, --quiet           Silent mode, no output\n");
     fprintf(stderr, "  -v, --verbose         Detailed output\n");
@@ -253,6 +283,11 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  %s -d model/ -p \"a cat on a rainbow\" -o cat.png\n", prog);
     fprintf(stderr, "  %s -d model/ -p \"oil painting\" -i photo.png -o art.png\n", prog);
     fprintf(stderr, "  %s -d model/ -p \"combine them\" -i car.png -i beach.png -o result.png\n", prog);
+    fprintf(stderr, "  %s -d model/ -i photo.png --encode-latent photo.flxlat\n", prog);
+    fprintf(stderr, "  %s -d model/ -p \"oil painting\" --input-latent photo.flxlat -o art.png\n", prog);
+    fprintf(stderr, "  %s -d model/ --morph-daemon --anchor-center-latent c.flxlat \\\n", prog);
+    fprintf(stderr, "      --anchor-tl-latent tl.flxlat --anchor-tr-latent tr.flxlat \\\n");
+    fprintf(stderr, "      --anchor-bl-latent bl.flxlat --anchor-br-latent br.flxlat\n");
 }
 
 /* ========================================================================
@@ -277,6 +312,19 @@ int main(int argc, char *argv[]) {
         {"input",      required_argument, 0, 'i'},
         {"embeddings", required_argument, 0, 'e'},
         {"noise",      required_argument, 0, 'n'},
+        {"input-latent", required_argument, 0, 260},
+        {"encode-latent", required_argument, 0, 261},
+        {"morph-daemon", no_argument,      0, 262},
+        {"anchor-center-latent", required_argument, 0, 263},
+        {"anchor-tl-latent", required_argument, 0, 264},
+        {"anchor-tr-latent", required_argument, 0, 265},
+        {"anchor-bl-latent", required_argument, 0, 266},
+        {"anchor-br-latent", required_argument, 0, 267},
+        {"preview-width", required_argument, 0, 268},
+        {"preview-height", required_argument, 0, 269},
+        {"preview-steps", required_argument, 0, 270},
+        {"preview-guidance", required_argument, 0, 271},
+        {"morph-beta", required_argument, 0, 272},
         {"quiet",      no_argument,       0, 'q'},
         {"verbose",    no_argument,       0, 'v'},
         {"help",       no_argument,       0, 'h'},
@@ -304,6 +352,19 @@ int main(int argc, char *argv[]) {
     int num_inputs = 0;
     char *embeddings_path = NULL;
     char *noise_path = NULL;
+    char *input_latent_path = NULL;
+    char *encode_latent_path = NULL;
+    int morph_daemon = 0;
+    char *anchor_center_latent_path = NULL;
+    char *anchor_tl_latent_path = NULL;
+    char *anchor_tr_latent_path = NULL;
+    char *anchor_bl_latent_path = NULL;
+    char *anchor_br_latent_path = NULL;
+    int preview_width = 0;
+    int preview_height = 0;
+    int preview_steps = 0;
+    float preview_guidance = 0.0f;
+    float morph_beta = 3.0f;
 
     flux_params params = {
         .width = DEFAULT_WIDTH,
@@ -345,6 +406,19 @@ int main(int argc, char *argv[]) {
                 break;
             case 'e': embeddings_path = optarg; break;
             case 'n': noise_path = optarg; break;
+            case 260: input_latent_path = optarg; break;
+            case 261: encode_latent_path = optarg; break;
+            case 262: morph_daemon = 1; break;
+            case 263: anchor_center_latent_path = optarg; break;
+            case 264: anchor_tl_latent_path = optarg; break;
+            case 265: anchor_tr_latent_path = optarg; break;
+            case 266: anchor_bl_latent_path = optarg; break;
+            case 267: anchor_br_latent_path = optarg; break;
+            case 268: preview_width = atoi(optarg); break;
+            case 269: preview_height = atoi(optarg); break;
+            case 270: preview_steps = atoi(optarg); break;
+            case 271: preview_guidance = atof(optarg); break;
+            case 272: morph_beta = atof(optarg); break;
             case 'q': output_level = OUTPUT_QUIET; break;
             case 'v': output_level = OUTPUT_VERBOSE; flux_verbose = 1; break;
             case 'h': print_usage(argv[0]); return 0;
@@ -414,10 +488,58 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* Interactive mode: -d provided but no -p, -e, -o, or --debug-py */
-    int interactive_mode = (!prompt && !embeddings_path && !output_path && !debug_py);
+    int encode_only_mode = (encode_latent_path != NULL);
+    int morph_mode = morph_daemon;
 
-    if (!interactive_mode) {
+    /* Interactive mode: -d provided but no generation or latent mode args. */
+    int interactive_mode = (!prompt && !embeddings_path && !output_path &&
+                            !debug_py && !input_latent_path && !encode_only_mode &&
+                            !morph_mode);
+
+    if (input_latent_path && num_inputs > 0) {
+        fprintf(stderr, "Error: --input-latent cannot be used with --input (-i)\n");
+        return 1;
+    }
+
+    if (encode_only_mode) {
+        if (num_inputs != 1) {
+            fprintf(stderr, "Error: --encode-latent requires exactly one --input image\n");
+            return 1;
+        }
+        if ((width_set && !height_set) || (!width_set && height_set)) {
+            fprintf(stderr, "Error: --encode-latent requires both --width and --height when resizing\n");
+            return 1;
+        }
+        if (output_path || prompt || embeddings_path || noise_path ||
+            input_latent_path || debug_py) {
+            fprintf(stderr, "Error: --encode-latent is an encode-only mode and cannot be combined with generation options\n");
+            return 1;
+        }
+    }
+
+    if (morph_mode) {
+        if (!anchor_center_latent_path || !anchor_tl_latent_path ||
+            !anchor_tr_latent_path || !anchor_bl_latent_path ||
+            !anchor_br_latent_path) {
+            fprintf(stderr, "Error: --morph-daemon requires all 5 anchor latent paths\n");
+            return 1;
+        }
+        if (num_inputs > 0 || input_latent_path || encode_only_mode ||
+            embeddings_path || noise_path || output_path || debug_py) {
+            fprintf(stderr, "Error: --morph-daemon cannot be combined with other input/output modes\n");
+            return 1;
+        }
+        if (morph_beta <= 0.0f) {
+            fprintf(stderr, "Error: --morph-beta must be > 0\n");
+            return 1;
+        }
+        if (preview_width < 0 || preview_height < 0 || preview_steps < 0) {
+            fprintf(stderr, "Error: preview parameters must be non-negative\n");
+            return 1;
+        }
+    }
+
+    if (!interactive_mode && !encode_only_mode && !morph_mode) {
         if (!prompt && !embeddings_path && !debug_py) {
             fprintf(stderr, "Error: Prompt (-p) or embeddings file (-e) is required\n\n");
             print_usage(argv[0]);
@@ -459,9 +581,19 @@ int main(int argc, char *argv[]) {
     LOG_VERBOSE("================================\n");
     LOG_VERBOSE("Model: %s\n", model_dir);
     if (prompt) LOG_VERBOSE("Prompt: %s\n", prompt);
-    LOG_VERBOSE("Output: %s\n", output_path);
+    if (output_path) LOG_VERBOSE("Output: %s\n", output_path);
     LOG_VERBOSE("Size: %dx%d\n", params.width, params.height);
     LOG_VERBOSE("Steps: %d\n", params.num_steps);
+    if (input_latent_path) LOG_VERBOSE("Input latent: %s\n", input_latent_path);
+    if (encode_latent_path) LOG_VERBOSE("Encode latent output: %s\n", encode_latent_path);
+    if (morph_mode) {
+        LOG_VERBOSE("Morph daemon: enabled\n");
+        LOG_VERBOSE("  center=%s\n", anchor_center_latent_path);
+        LOG_VERBOSE("  tl=%s\n", anchor_tl_latent_path);
+        LOG_VERBOSE("  tr=%s\n", anchor_tr_latent_path);
+        LOG_VERBOSE("  bl=%s\n", anchor_bl_latent_path);
+        LOG_VERBOSE("  br=%s\n", anchor_br_latent_path);
+    }
     if (num_inputs > 0) {
         LOG_VERBOSE("Input images: %d\n", num_inputs);
         for (int i = 0; i < num_inputs; i++) {
@@ -522,6 +654,343 @@ int main(int argc, char *argv[]) {
         return rc;
     }
 
+    if (encode_only_mode) {
+        LOG_NORMAL("Encoding latent from %s...", input_paths[0]);
+        if (output_level >= OUTPUT_NORMAL) fflush(stderr);
+        timer_begin();
+
+        flux_image *input = flux_image_load(input_paths[0]);
+        if (!input) {
+            fprintf(stderr, "\nError: Failed to load input image: %s\n", input_paths[0]);
+            flux_free(ctx);
+            return 1;
+        }
+
+        int encode_w = input->width;
+        int encode_h = input->height;
+        if (width_set && height_set) {
+            encode_w = params.width;
+            encode_h = params.height;
+
+            if (encode_w > FLUX_VAE_MAX_DIM || encode_h > FLUX_VAE_MAX_DIM) {
+                float scale = (float)FLUX_VAE_MAX_DIM /
+                              (encode_w > encode_h ? encode_w : encode_h);
+                encode_w = (int)(encode_w * scale);
+                encode_h = (int)(encode_h * scale);
+            }
+            encode_w = (encode_w / 16) * 16;
+            encode_h = (encode_h / 16) * 16;
+            if (encode_w < 64 || encode_h < 64) {
+                fprintf(stderr, "\nError: Encoded latent source size too small after alignment (%dx%d)\n",
+                        encode_w, encode_h);
+                flux_image_free(input);
+                flux_free(ctx);
+                return 1;
+            }
+        }
+
+        flux_image *img_to_encode = input;
+        flux_image *resized = NULL;
+        if (input->width != encode_w || input->height != encode_h) {
+            resized = flux_image_resize(input, encode_w, encode_h);
+            if (!resized) {
+                fprintf(stderr, "\nError: Failed to resize input image to %dx%d\n", encode_w, encode_h);
+                flux_image_free(input);
+                flux_free(ctx);
+                return 1;
+            }
+            img_to_encode = resized;
+        }
+
+        int latent_h = 0, latent_w = 0;
+        float *latent = flux_encode_image(ctx, img_to_encode, &latent_h, &latent_w);
+        if (resized) flux_image_free(resized);
+        flux_image_free(input);
+        if (!latent) {
+            fprintf(stderr, "\nError: Failed to encode image: %s\n", flux_get_error());
+            flux_free(ctx);
+            return 1;
+        }
+
+        if (flux_save_latent(encode_latent_path, latent, latent_h, latent_w) != 0) {
+            fprintf(stderr, "\nError: Failed to save latent: %s\n", flux_get_error());
+            free(latent);
+            flux_free(ctx);
+            return 1;
+        }
+
+        LOG_NORMAL(" done (%.1fs)\n", timer_end());
+        LOG_NORMAL("Saved latent %s (%dx%d latent, %dx%d image)\n",
+                   encode_latent_path, latent_w, latent_h, latent_w * 16, latent_h * 16);
+
+        free(latent);
+        flux_free(ctx);
+#ifdef USE_METAL
+        flux_metal_cleanup();
+#endif
+        return 0;
+    }
+
+    if (morph_mode) {
+        int rc = 0;
+        int anchor_h = 0, anchor_w = 0;
+        int h = 0, w = 0;
+        float *anchor_center = NULL;
+        float *anchor_tl = NULL;
+        float *anchor_tr = NULL;
+        float *anchor_bl = NULL;
+        float *anchor_br = NULL;
+        float *mixed_latent = NULL;
+        size_t latent_count = 0;
+        char prompt_buf[2048];
+        flux_params preview_params = params;
+
+        if (prompt) {
+            strncpy(prompt_buf, prompt, sizeof(prompt_buf) - 1);
+            prompt_buf[sizeof(prompt_buf) - 1] = '\0';
+        } else {
+            prompt_buf[0] = '\0';
+        }
+
+        LOG_NORMAL("Loading morph anchor latents...");
+        if (output_level >= OUTPUT_NORMAL) fflush(stderr);
+        timer_begin();
+
+        anchor_center = flux_load_latent(anchor_center_latent_path, &anchor_h, &anchor_w);
+        if (!anchor_center) {
+            fprintf(stderr, "\nError: Failed to load center anchor latent: %s\n", flux_get_error());
+            rc = 1;
+            goto morph_cleanup;
+        }
+
+        anchor_tl = flux_load_latent(anchor_tl_latent_path, &h, &w);
+        if (!anchor_tl) {
+            fprintf(stderr, "\nError: Failed to load TL anchor latent: %s\n", flux_get_error());
+            rc = 1;
+            goto morph_cleanup;
+        }
+        if (h != anchor_h || w != anchor_w) {
+            fprintf(stderr, "\nError: TL anchor latent size mismatch (%dx%d vs %dx%d)\n",
+                    w, h, anchor_w, anchor_h);
+            rc = 1;
+            goto morph_cleanup;
+        }
+
+        anchor_tr = flux_load_latent(anchor_tr_latent_path, &h, &w);
+        if (!anchor_tr) {
+            fprintf(stderr, "\nError: Failed to load TR anchor latent: %s\n", flux_get_error());
+            rc = 1;
+            goto morph_cleanup;
+        }
+        if (h != anchor_h || w != anchor_w) {
+            fprintf(stderr, "\nError: TR anchor latent size mismatch (%dx%d vs %dx%d)\n",
+                    w, h, anchor_w, anchor_h);
+            rc = 1;
+            goto morph_cleanup;
+        }
+
+        anchor_bl = flux_load_latent(anchor_bl_latent_path, &h, &w);
+        if (!anchor_bl) {
+            fprintf(stderr, "\nError: Failed to load BL anchor latent: %s\n", flux_get_error());
+            rc = 1;
+            goto morph_cleanup;
+        }
+        if (h != anchor_h || w != anchor_w) {
+            fprintf(stderr, "\nError: BL anchor latent size mismatch (%dx%d vs %dx%d)\n",
+                    w, h, anchor_w, anchor_h);
+            rc = 1;
+            goto morph_cleanup;
+        }
+
+        anchor_br = flux_load_latent(anchor_br_latent_path, &h, &w);
+        if (!anchor_br) {
+            fprintf(stderr, "\nError: Failed to load BR anchor latent: %s\n", flux_get_error());
+            rc = 1;
+            goto morph_cleanup;
+        }
+        if (h != anchor_h || w != anchor_w) {
+            fprintf(stderr, "\nError: BR anchor latent size mismatch (%dx%d vs %dx%d)\n",
+                    w, h, anchor_w, anchor_h);
+            rc = 1;
+            goto morph_cleanup;
+        }
+
+        LOG_NORMAL(" done (%.1fs)\n", timer_end());
+        LOG_NORMAL("Anchor latent size: %dx%d (%dx%d image space)\n",
+                   anchor_w, anchor_h, anchor_w * 16, anchor_h * 16);
+
+        if (!width_set) params.width = anchor_w * 16;
+        if (!height_set) params.height = anchor_h * 16;
+
+        params.width = (params.width / 16) * 16;
+        params.height = (params.height / 16) * 16;
+
+        if (preview_width <= 0) preview_width = (params.width < 512) ? params.width : 512;
+        if (preview_height <= 0) preview_height = (params.height < 512) ? params.height : 512;
+        if (preview_steps <= 0) preview_steps = flux_is_distilled(ctx) ? 4 : 10;
+        if (preview_guidance <= 0.0f) {
+            preview_guidance = flux_is_distilled(ctx) ? 1.0f : 4.0f;
+        }
+
+        preview_width = (preview_width / 16) * 16;
+        preview_height = (preview_height / 16) * 16;
+        if (preview_width < 64 || preview_height < 64) {
+            fprintf(stderr, "Error: Preview size must be at least 64x64\n");
+            rc = 1;
+            goto morph_cleanup;
+        }
+        if (preview_steps < 1 || preview_steps > FLUX_MAX_STEPS) {
+            fprintf(stderr, "Error: Preview steps must be between 1 and %d\n", FLUX_MAX_STEPS);
+            rc = 1;
+            goto morph_cleanup;
+        }
+
+        preview_params.width = preview_width;
+        preview_params.height = preview_height;
+        preview_params.num_steps = preview_steps;
+        preview_params.guidance = preview_guidance;
+
+        latent_count = (size_t)FLUX_LATENT_CHANNELS * (size_t)anchor_h * (size_t)anchor_w;
+        mixed_latent = (float *)malloc(latent_count * sizeof(float));
+        if (!mixed_latent) {
+            fprintf(stderr, "Error: Out of memory allocating mixed latent buffer\n");
+            rc = 1;
+            goto morph_cleanup;
+        }
+
+        LOG_NORMAL("Morph daemon ready.\n");
+        LOG_NORMAL("Commands:\n");
+        LOG_NORMAL("  preview <x> <y> <seed> <output_png>\n");
+        LOG_NORMAL("  render  <x> <y> <seed> <output_png>\n");
+        LOG_NORMAL("  weights <x> <y>\n");
+        LOG_NORMAL("  prompt <text>\n");
+        LOG_NORMAL("  quit\n");
+        printf("{\"ok\":true,\"event\":\"ready\",\"latent_h\":%d,\"latent_w\":%d,\"render_w\":%d,\"render_h\":%d,\"preview_w\":%d,\"preview_h\":%d}\n",
+               anchor_h, anchor_w, params.width, params.height, preview_params.width, preview_params.height);
+        fflush(stdout);
+
+        char line[4096];
+        while (fgets(line, sizeof(line), stdin) != NULL) {
+            char *cmd = trim_whitespace(line);
+            if (*cmd == '\0') continue;
+
+            if (strcmp(cmd, "quit") == 0) {
+                printf("{\"ok\":true,\"event\":\"bye\"}\n");
+                fflush(stdout);
+                break;
+            }
+
+            if (strcmp(cmd, "help") == 0) {
+                printf("{\"ok\":true,\"event\":\"help\",\"commands\":\"preview x y seed out | render x y seed out | weights x y | prompt TEXT | quit\"}\n");
+                fflush(stdout);
+                continue;
+            }
+
+            if (strncmp(cmd, "prompt ", 7) == 0) {
+                char *new_prompt = trim_whitespace(cmd + 7);
+                strncpy(prompt_buf, new_prompt, sizeof(prompt_buf) - 1);
+                prompt_buf[sizeof(prompt_buf) - 1] = '\0';
+                printf("{\"ok\":true,\"event\":\"prompt\",\"prompt_len\":%zu}\n", strlen(prompt_buf));
+                fflush(stdout);
+                continue;
+            }
+
+            if (strncmp(cmd, "weights ", 8) == 0) {
+                float x = 0.0f, y = 0.0f;
+                if (sscanf(cmd + 8, "%f %f", &x, &y) != 2) {
+                    printf("{\"ok\":false,\"error\":\"Usage: weights <x> <y>\"}\n");
+                    fflush(stdout);
+                    continue;
+                }
+                flux_morph_weights weights;
+                if (flux_compute_style_morph_weights(x, y, morph_beta, &weights) != 0) {
+                    printf("{\"ok\":false,\"error\":\"%s\"}\n", flux_get_error());
+                    fflush(stdout);
+                    continue;
+                }
+                printf("{\"ok\":true,\"event\":\"weights\",\"center\":%.6f,\"tl\":%.6f,\"tr\":%.6f,\"bl\":%.6f,\"br\":%.6f}\n",
+                       weights.center, weights.tl, weights.tr, weights.bl, weights.br);
+                fflush(stdout);
+                continue;
+            }
+
+            int is_preview = 0;
+            char *args = NULL;
+            if (strncmp(cmd, "preview ", 8) == 0) {
+                is_preview = 1;
+                args = cmd + 8;
+            } else if (strncmp(cmd, "render ", 7) == 0) {
+                is_preview = 0;
+                args = cmd + 7;
+            } else {
+                printf("{\"ok\":false,\"error\":\"Unknown command\"}\n");
+                fflush(stdout);
+                continue;
+            }
+
+            float x = 0.0f, y = 0.0f;
+            long long seed = 0;
+            char output_file[2048];
+            if (sscanf(args, "%f %f %lld %2047s", &x, &y, &seed, output_file) != 4) {
+                printf("{\"ok\":false,\"error\":\"Usage: preview/render <x> <y> <seed> <output_png>\"}\n");
+                fflush(stdout);
+                continue;
+            }
+
+            flux_morph_weights weights;
+            if (flux_compute_style_morph_weights(x, y, morph_beta, &weights) != 0) {
+                printf("{\"ok\":false,\"error\":\"%s\"}\n", flux_get_error());
+                fflush(stdout);
+                continue;
+            }
+
+            if (flux_mix_style_latents(anchor_center, anchor_tl, anchor_tr, anchor_bl, anchor_br,
+                                       anchor_h, anchor_w, &weights, mixed_latent) != 0) {
+                printf("{\"ok\":false,\"error\":\"%s\"}\n", flux_get_error());
+                fflush(stdout);
+                continue;
+            }
+
+            flux_params req = is_preview ? preview_params : params;
+            req.seed = (int64_t)seed;
+            flux_image *img = flux_img2img_latent(ctx, prompt_buf, mixed_latent,
+                                                  anchor_h, anchor_w, &req);
+            if (!img) {
+                printf("{\"ok\":false,\"error\":\"%s\"}\n", flux_get_error());
+                fflush(stdout);
+                continue;
+            }
+
+            if (flux_image_save_with_seed(img, output_file, (int64_t)seed) != 0) {
+                flux_image_free(img);
+                printf("{\"ok\":false,\"error\":\"Failed to save output image\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            flux_image_free(img);
+
+            printf("{\"ok\":true,\"mode\":\"%s\",\"output\":\"%s\",\"seed\":%lld,\"center\":%.6f,\"tl\":%.6f,\"tr\":%.6f,\"bl\":%.6f,\"br\":%.6f}\n",
+                   is_preview ? "preview" : "render",
+                   output_file,
+                   seed,
+                   weights.center, weights.tl, weights.tr, weights.bl, weights.br);
+            fflush(stdout);
+        }
+
+morph_cleanup:
+        free(mixed_latent);
+        free(anchor_center);
+        free(anchor_tl);
+        free(anchor_tr);
+        free(anchor_bl);
+        free(anchor_br);
+        flux_free(ctx);
+#ifdef USE_METAL
+        flux_metal_cleanup();
+#endif
+        return rc;
+    }
+
     /* Set up progress callbacks (for normal and verbose modes) */
     if (output_level >= OUTPUT_NORMAL) {
         cli_setup_progress();
@@ -546,6 +1015,29 @@ int main(int argc, char *argv[]) {
         /* ============== Debug mode: use Python inputs ============== */
         LOG_NORMAL("Debug mode: loading Python inputs from /tmp/py_*.bin\n");
         output = flux_img2img_debug_py(ctx, &params);
+    } else if (input_latent_path) {
+        /* ============== img2img from pre-encoded latent ============== */
+        LOG_NORMAL("Loading input latent...");
+        if (output_level >= OUTPUT_NORMAL) fflush(stderr);
+        timer_begin();
+
+        int latent_h = 0, latent_w = 0;
+        float *input_latent = flux_load_latent(input_latent_path, &latent_h, &latent_w);
+        if (!input_latent) {
+            fprintf(stderr, "\nError: Failed to load latent: %s\n", flux_get_error());
+            flux_free(ctx);
+            return 1;
+        }
+
+        LOG_NORMAL(" done (%.1fs)\n", timer_end());
+        LOG_VERBOSE("  Input latent: %dx%d (image space %dx%d)\n",
+                    latent_w, latent_h, latent_w * 16, latent_h * 16);
+
+        if (!width_set) params.width = latent_w * 16;
+        if (!height_set) params.height = latent_h * 16;
+
+        output = flux_img2img_latent(ctx, prompt, input_latent, latent_h, latent_w, &params);
+        free(input_latent);
     } else if (num_inputs > 0) {
         /* ============== Image-to-image mode (single or multi-reference) ============== */
         LOG_NORMAL("Loading %d input image%s...", num_inputs, num_inputs > 1 ? "s" : "");
