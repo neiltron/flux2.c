@@ -258,6 +258,13 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  --latent-walk N       Generate N slerp-interpolated frames between two inputs\n");
     fprintf(stderr, "                        Inputs: two -i images or .flxlat files\n");
     fprintf(stderr, "                        Output: -o pattern with %%d (e.g., frame_%%03d.png)\n\n");
+    fprintf(stderr, "Latent grid (2D interpolation sprite sheet):\n");
+    fprintf(stderr, "  --latent-grid WxH     Generate WxH grid of bilinear-slerp-interpolated cells\n");
+    fprintf(stderr, "  --latent-grid N       Same as NxN (square grid)\n");
+    fprintf(stderr, "                        Inputs: 3 or 4 -i images/flxlat (corners A,B,C[,D])\n");
+    fprintf(stderr, "                        Layout: A=top-left, B=top-right, C=bottom-left, D=bottom-right\n");
+    fprintf(stderr, "                        3 inputs: D is synthesized (parallelogram completion)\n");
+    fprintf(stderr, "                        Output: single sprite sheet PNG\n\n");
     fprintf(stderr, "Style morph daemon options:\n");
     fprintf(stderr, "      --morph-daemon            Start 5-anchor morph daemon (stdin commands)\n");
     fprintf(stderr, "      --anchor-center-latent P  Center anchor latent (.flxlat)\n");
@@ -294,6 +301,8 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "      --anchor-bl-latent bl.flxlat --anchor-br-latent br.flxlat\n");
     fprintf(stderr, "  %s -d model/ --latent-walk 10 -i a.png -i b.png -o /tmp/frame_%%03d.png\n", prog);
     fprintf(stderr, "  %s -d model/ --latent-walk 30 -i a.flxlat -i b.flxlat -o /tmp/walk.png\n", prog);
+    fprintf(stderr, "  %s -d model/ --latent-grid 5x5 -i a.png -i b.png -i c.png -o /tmp/grid.png\n", prog);
+    fprintf(stderr, "  %s -d model/ --latent-grid 3 -i tl.flxlat -i tr.flxlat -i bl.flxlat -i br.flxlat -o grid.png\n", prog);
 }
 
 /* ========================================================================
@@ -332,6 +341,7 @@ int main(int argc, char *argv[]) {
         {"preview-guidance", required_argument, 0, 271},
         {"morph-beta", required_argument, 0, 272},
         {"latent-walk", required_argument, 0, 273},
+        {"latent-grid", required_argument, 0, 274},
         {"quiet",      no_argument,       0, 'q'},
         {"verbose",    no_argument,       0, 'v'},
         {"help",       no_argument,       0, 'h'},
@@ -373,6 +383,7 @@ int main(int argc, char *argv[]) {
     float preview_guidance = 0.0f;
     float morph_beta = 3.0f;
     int latent_walk_frames = 0;
+    int latent_grid_w = 0, latent_grid_h = 0;
 
     flux_params params = {
         .width = DEFAULT_WIDTH,
@@ -428,6 +439,13 @@ int main(int argc, char *argv[]) {
             case 271: preview_guidance = atof(optarg); break;
             case 272: morph_beta = atof(optarg); break;
             case 273: latent_walk_frames = atoi(optarg); break;
+            case 274:
+                if (strchr(optarg, 'x')) {
+                    sscanf(optarg, "%dx%d", &latent_grid_w, &latent_grid_h);
+                } else {
+                    latent_grid_w = latent_grid_h = atoi(optarg);
+                }
+                break;
             case 'q': output_level = OUTPUT_QUIET; break;
             case 'v': output_level = OUTPUT_VERBOSE; flux_verbose = 1; break;
             case 'h': print_usage(argv[0]); return 0;
@@ -500,11 +518,12 @@ int main(int argc, char *argv[]) {
     int encode_only_mode = (encode_latent_path != NULL);
     int morph_mode = morph_daemon;
     int walk_mode = (latent_walk_frames > 0);
+    int grid_mode = (latent_grid_w > 0 && latent_grid_h > 0);
 
     /* Interactive mode: -d provided but no generation or latent mode args. */
     int interactive_mode = (!prompt && !embeddings_path && !output_path &&
                             !debug_py && !input_latent_path && !encode_only_mode &&
-                            !morph_mode && !walk_mode);
+                            !morph_mode && !walk_mode && !grid_mode);
 
     if (input_latent_path && num_inputs > 0) {
         fprintf(stderr, "Error: --input-latent cannot be used with --input (-i)\n");
@@ -569,7 +588,30 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if (!interactive_mode && !encode_only_mode && !morph_mode && !walk_mode) {
+    if (grid_mode) {
+        if (num_inputs < 3 || num_inputs > 4) {
+            fprintf(stderr, "Error: --latent-grid requires 3 or 4 -i inputs (images or .flxlat files)\n");
+            fprintf(stderr, "  3 inputs: A (top-left), B (top-right), C (bottom-left) — 4th corner synthesized\n");
+            fprintf(stderr, "  4 inputs: A (top-left), B (top-right), C (bottom-left), D (bottom-right)\n");
+            return 1;
+        }
+        if (!output_path) {
+            fprintf(stderr, "Error: --latent-grid requires -o output path\n");
+            return 1;
+        }
+        if (latent_grid_w < 2 || latent_grid_h < 2) {
+            fprintf(stderr, "Error: --latent-grid requires at least 2x2\n");
+            return 1;
+        }
+        if (encode_only_mode || morph_mode || walk_mode || prompt ||
+            embeddings_path || input_latent_path || debug_py) {
+            fprintf(stderr, "Error: --latent-grid cannot be combined with other generation modes\n");
+            return 1;
+        }
+    }
+
+    if (!interactive_mode && !encode_only_mode && !morph_mode && !walk_mode &&
+        !grid_mode) {
         if (!prompt && !embeddings_path && !debug_py) {
             fprintf(stderr, "Error: Prompt (-p) or embeddings file (-e) is required\n\n");
             print_usage(argv[0]);
@@ -1014,6 +1056,208 @@ morph_cleanup:
         free(anchor_tr);
         free(anchor_bl);
         free(anchor_br);
+        flux_free(ctx);
+#ifdef USE_METAL
+        flux_metal_cleanup();
+#endif
+        return rc;
+    }
+
+    if (grid_mode) {
+        int rc = 0;
+        float *latents[4] = {NULL, NULL, NULL, NULL};
+        int lh[4] = {0}, lw[4] = {0};
+        float *interp = NULL, *temp1 = NULL, *temp2 = NULL;
+        flux_image *sheet = NULL;
+        int num_corners = (num_inputs == 4) ? 4 : 3;
+
+        /* Load or encode all corner inputs */
+        for (int idx = 0; idx < num_corners; idx++) {
+            const char *path = input_paths[idx];
+            size_t plen = strlen(path);
+            int is_latent = (plen >= 7 &&
+                             strcmp(path + plen - 7, ".flxlat") == 0);
+
+            if (is_latent) {
+                LOG_NORMAL("Loading latent %s...", path);
+                if (output_level >= OUTPUT_NORMAL) fflush(stderr);
+                timer_begin();
+                latents[idx] = flux_load_latent(path, &lh[idx], &lw[idx]);
+                if (!latents[idx]) {
+                    fprintf(stderr, "\nError: Failed to load latent: %s\n",
+                            flux_get_error());
+                    rc = 1;
+                    goto grid_cleanup;
+                }
+                LOG_NORMAL(" done (%.1fs)\n", timer_end());
+            } else {
+                LOG_NORMAL("Encoding %s...", path);
+                if (output_level >= OUTPUT_NORMAL) fflush(stderr);
+                timer_begin();
+                flux_image *img = flux_image_load(path);
+                if (!img) {
+                    fprintf(stderr, "\nError: Failed to load image: %s\n",
+                            path);
+                    rc = 1;
+                    goto grid_cleanup;
+                }
+
+                flux_image *to_encode = img;
+                flux_image *resized = NULL;
+                if (width_set && height_set) {
+                    int enc_w = (params.width / 16) * 16;
+                    int enc_h = (params.height / 16) * 16;
+                    if (img->width != enc_w || img->height != enc_h) {
+                        resized = flux_image_resize(img, enc_w, enc_h);
+                        if (!resized) {
+                            fprintf(stderr, "\nError: Failed to resize\n");
+                            flux_image_free(img);
+                            rc = 1;
+                            goto grid_cleanup;
+                        }
+                        to_encode = resized;
+                    }
+                }
+
+                latents[idx] = flux_encode_image(ctx, to_encode,
+                                                  &lh[idx], &lw[idx]);
+                if (resized) flux_image_free(resized);
+                flux_image_free(img);
+                if (!latents[idx]) {
+                    fprintf(stderr, "\nError: Failed to encode: %s\n",
+                            flux_get_error());
+                    rc = 1;
+                    goto grid_cleanup;
+                }
+                LOG_NORMAL(" done (%.1fs) [%dx%d latent]\n",
+                           timer_end(), lw[idx], lh[idx]);
+            }
+        }
+
+        /* Validate all latents have same dimensions */
+        for (int idx = 1; idx < num_corners; idx++) {
+            if (lh[idx] != lh[0] || lw[idx] != lw[0]) {
+                fprintf(stderr, "Error: Latent size mismatch: input %d is "
+                        "%dx%d but input 1 is %dx%d\n"
+                        "  Encode all images at the same -W/-H.\n",
+                        idx + 1, lw[idx], lh[idx], lw[0], lh[0]);
+                rc = 1;
+                goto grid_cleanup;
+            }
+        }
+
+        int lat_h = lh[0], lat_w = lw[0];
+        size_t latent_count = (size_t)FLUX_LATENT_CHANNELS *
+                              (size_t)lat_h * (size_t)lat_w;
+
+        /* Synthesize 4th corner if only 3 inputs (parallelogram completion):
+         * D = B + C - A  (top-right + bottom-left - top-left) */
+        if (num_corners == 3) {
+            latents[3] = (float *)malloc(latent_count * sizeof(float));
+            if (!latents[3]) {
+                fprintf(stderr, "Error: Out of memory\n");
+                rc = 1;
+                goto grid_cleanup;
+            }
+            for (size_t i = 0; i < latent_count; i++) {
+                latents[3][i] = latents[1][i] + latents[2][i] - latents[0][i];
+            }
+            LOG_NORMAL("Synthesized 4th corner (parallelogram completion)\n");
+        }
+
+        /* Allocate work buffers */
+        interp = (float *)malloc(latent_count * sizeof(float));
+        temp1 = (float *)malloc(latent_count * sizeof(float));
+        temp2 = (float *)malloc(latent_count * sizeof(float));
+        if (!interp || !temp1 || !temp2) {
+            fprintf(stderr, "Error: Out of memory\n");
+            rc = 1;
+            goto grid_cleanup;
+        }
+
+        int cell_w = lat_w * 16;
+        int cell_h = lat_h * 16;
+        int sheet_w = cell_w * latent_grid_w;
+        int sheet_h = cell_h * latent_grid_h;
+
+        sheet = flux_image_create(sheet_w, sheet_h, 3);
+        if (!sheet) {
+            fprintf(stderr, "Error: Failed to create %dx%d sprite sheet\n",
+                    sheet_w, sheet_h);
+            rc = 1;
+            goto grid_cleanup;
+        }
+
+        LOG_NORMAL("Generating %dx%d grid (%dx%d sprite sheet, "
+                   "%dx%d cells)...\n",
+                   latent_grid_w, latent_grid_h, sheet_w, sheet_h,
+                   cell_w, cell_h);
+
+        int total = latent_grid_w * latent_grid_h;
+        int frame = 0;
+
+        for (int gy = 0; gy < latent_grid_h; gy++) {
+            float v = (latent_grid_h > 1)
+                      ? (float)gy / (float)(latent_grid_h - 1) : 0.0f;
+            for (int gx = 0; gx < latent_grid_w; gx++) {
+                float u = (latent_grid_w > 1)
+                          ? (float)gx / (float)(latent_grid_w - 1) : 0.0f;
+                frame++;
+
+                /* Bilinear slerp:
+                 * top    = slerp(A, B, u)
+                 * bottom = slerp(C, D, u)
+                 * result = slerp(top, bottom, v) */
+                flux_slerp_latents(latents[0], latents[1],
+                                   lat_h, lat_w, u, temp1);
+                flux_slerp_latents(latents[2], latents[3],
+                                   lat_h, lat_w, u, temp2);
+                flux_slerp_latents(temp1, temp2,
+                                   lat_h, lat_w, v, interp);
+
+                LOG_NORMAL("  Cell [%d,%d] (%d/%d, u=%.2f v=%.2f)...",
+                           gx, gy, frame, total, u, v);
+                if (output_level >= OUTPUT_NORMAL) fflush(stderr);
+                timer_begin();
+
+                flux_image *cell = flux_decode_latent(ctx, interp,
+                                                      lat_h, lat_w);
+                if (!cell) {
+                    fprintf(stderr, "\nError: Failed to decode cell [%d,%d]: "
+                            "%s\n", gx, gy, flux_get_error());
+                    rc = 1;
+                    goto grid_cleanup;
+                }
+
+                /* Blit cell into sprite sheet */
+                int ox = gx * cell_w;
+                int oy = gy * cell_h;
+                for (int y = 0; y < cell->height; y++) {
+                    memcpy(sheet->data + ((oy + y) * sheet_w + ox) * 3,
+                           cell->data + y * cell->width * cell->channels,
+                           cell_w * 3);
+                }
+                flux_image_free(cell);
+
+                LOG_NORMAL(" done (%.1fs)\n", timer_end());
+            }
+        }
+
+        if (flux_image_save(sheet, output_path) != 0) {
+            fprintf(stderr, "Error: Failed to save %s\n", output_path);
+            rc = 1;
+            goto grid_cleanup;
+        }
+
+        LOG_NORMAL("Latent grid complete: %dx%d sprite sheet saved to %s\n",
+                   latent_grid_w, latent_grid_h, output_path);
+
+grid_cleanup:
+        for (int idx = 0; idx < 4; idx++) free(latents[idx]);
+        free(interp);
+        free(temp1);
+        free(temp2);
+        flux_image_free(sheet);
         flux_free(ctx);
 #ifdef USE_METAL
         flux_metal_cleanup();
